@@ -9,7 +9,6 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::commands::{AppContext, encode_path_segment};
-use crate::credentials::TokenSource;
 use crate::error::{CliError, CliResult};
 use crate::output::{fmt_opt_str, fmt_opt_timestamp, fmt_timestamp, new_table};
 
@@ -261,8 +260,8 @@ pub struct SessionIdArgs {
 
 #[derive(Debug, Serialize)]
 struct QueryTrainingRunsRequest {
-    /// Always sent for a CLI session to match the session's team; omitted for a
-    /// River API key without `--team`, which reads its own account.
+    /// Sent when targeting a team (pinned team CLI session or explicit `--team`);
+    /// omitted for personal CLI sessions and River API keys without `--team`.
     #[serde(skip_serializing_if = "Option::is_none")]
     team_id: Option<Uuid>,
     limit: i64,
@@ -486,14 +485,11 @@ pub async fn run(ctx: &AppContext, args: RunsArgs) -> CliResult<()> {
 }
 
 async fn run_list(ctx: &AppContext, args: RunsListArgs) -> CliResult<()> {
-    let (client, auth) = ctx.authed_client()?;
-    // A River API key reads its own account: the team is optional and, when
-    // given, must be the key's own. A CLI session always names its team.
-    let team_id = if auth.source == TokenSource::ApiKeyEnv {
-        auth.team_id
-    } else {
-        Some(ctx.require_team_id(&auth, None)?)
-    };
+    let (client, _) = ctx.authed_client()?;
+    // Team CLI sessions pass their pinned team_id (including team RIVER_CLI_TOKEN
+    // resolved via header-free /api/me); personal CLI sessions and River API keys
+    // without --team omit team_id to read their own account.
+    let team_id = client.resolve_effective_team_id().await?;
 
     let req = QueryTrainingRunsRequest {
         team_id,

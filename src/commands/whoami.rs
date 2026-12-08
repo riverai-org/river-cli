@@ -24,10 +24,12 @@ pub struct WhoAmIArgs {}
 pub struct CliSessionInfo {
     pub session_id: Uuid,
     pub token_prefix: String,
-    pub team_id: Uuid,
+    #[serde(default)]
+    pub team_id: Option<Uuid>,
     #[serde(default)]
     pub team_name: Option<String>,
-    pub role: String,
+    #[serde(default)]
+    pub role: Option<String>,
     pub scope: String,
     pub expires_at: DateTime<Utc>,
 }
@@ -108,17 +110,22 @@ pub async fn run(ctx: &AppContext, _args: WhoAmIArgs) -> CliResult<()> {
             );
         }
         if let Some(s) = &parsed.cli_session {
-            println!(
-                "Role:         {}",
-                crate::output::sanitize_terminal_text(&s.role)
-            );
-            match s.team_name.as_deref().filter(|n| !n.is_empty()) {
-                Some(name) => println!(
-                    "Team:         {} ({})",
-                    crate::output::sanitize_terminal_text(name),
-                    s.team_id
-                ),
-                None => println!("Team:         {}", s.team_id),
+            if let Some(role) = s.role.as_deref().filter(|r| !r.is_empty()) {
+                println!(
+                    "Role:         {}",
+                    crate::output::sanitize_terminal_text(role)
+                );
+            }
+            if let Some(team_id) = s.team_id {
+                match s.team_name.as_deref().filter(|n| !n.is_empty()) {
+                    Some(name) => println!(
+                        "Team:         {} ({team_id})",
+                        crate::output::sanitize_terminal_text(name)
+                    ),
+                    None => println!("Team:         {team_id}"),
+                }
+            } else {
+                println!("Account:      Personal account");
             }
             println!(
                 "Scope:        {}",

@@ -388,10 +388,35 @@ impl CredentialsStore {
     }
 }
 
+/// Resolve the effective team ID for a stored profile credential.
+///
+/// Stored CLI sessions (`session_id.is_some()`) are authoritative for their
+/// pinned account (`Some(team_id)` for team sessions, `None` for personal
+/// sessions), so a personal session never silently inherits a stale `team_id`
+/// from `config.toml`.
+pub fn resolved_stored_team_id(
+    stored: Option<&StoredCredential>,
+    profile_team_id: Option<Uuid>,
+    explicit_team_override: Option<Uuid>,
+) -> Option<Uuid> {
+    if let Some(s) = stored {
+        if s.session_id.is_some() {
+            explicit_team_override.or(s.team_id)
+        } else {
+            explicit_team_override.or(s.team_id).or(profile_team_id)
+        }
+    } else {
+        explicit_team_override.or(profile_team_id)
+    }
+}
+
 /// Resolve and validate credentials for the target Console context.
 ///
 /// Enforces:
 /// 1. `RIVER_CLI_TOKEN` (if set) must be a valid `rvcli_` token (`rv_`/`rvmk_` rejected).
+///    Because it is an explicit environment override independent of the saved profile,
+///    it sends `X-River-Team` only when `--team` / `RIVER_TEAM` is explicitly provided,
+///    never borrowing an unrelated profile's `team_id`.
 /// 2. Stored profile token must be a valid `rvcli_` token AND match `ctx.origin` strictly.
 /// 3. Only without either is `RIVER_API_KEY` used: an `rv_` key, bound to the production
 ///    Console unless `RIVER_API_KEY_ORIGIN` names the target. It reads its own account, so
@@ -407,7 +432,7 @@ pub fn resolve_auth(
         return Ok(ResolvedAuth {
             token,
             source: TokenSource::Env,
-            team_id: explicit_team_override.or(ctx.team_id),
+            team_id: explicit_team_override,
             stored: None,
         });
     }
@@ -452,7 +477,7 @@ pub fn resolve_auth(
         ));
     }
 
-    let team_id = explicit_team_override.or(stored.team_id).or(ctx.team_id);
+    let team_id = resolved_stored_team_id(Some(&stored), ctx.team_id, explicit_team_override);
 
     Ok(ResolvedAuth {
         token,

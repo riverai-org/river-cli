@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use crate::client::ConsoleClient;
 use crate::config::{CliConfig, ResolvedContext};
-use crate::credentials::{ResolvedAuth, resolve_auth};
+use crate::credentials::{ResolvedAuth, TokenSource, resolve_auth};
 use crate::error::{CliError, CliResult};
 use crate::output::OutputConfig;
 
@@ -62,12 +62,15 @@ impl AppContext {
     /// Build an authenticated `ConsoleClient` using the resolved `rvcli_` session token.
     pub fn authed_client(&self) -> CliResult<(ConsoleClient, ResolvedAuth)> {
         let auth = self.resolve_auth()?;
-        let client = ConsoleClient::new(
+        let mut client = ConsoleClient::new(
             self.resolved.console_url.clone(),
             Some(auth.token.clone()),
             auth.team_id,
             self.output.verbose,
         )?;
+        if auth.source == TokenSource::Env && auth.team_id.is_none() {
+            client = client.with_env_team_resolution();
+        }
         Ok((client, auth))
     }
 

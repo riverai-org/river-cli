@@ -21,7 +21,7 @@ curl -fsSL https://raw.githubusercontent.com/riverai-org/river-cli/main/install.
 
 Installs `river` to `~/.local/bin` (override with `RIVER_INSTALL_DIR`) after
 verifying its SHA-256 checksum against the release's `SHA256SUMS`. Pin a
-specific version with `RIVER_VERSION=v0.1.0`.
+specific version with `RIVER_VERSION=v0.1.1`.
 
 ### Verify downloads
 

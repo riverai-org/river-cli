@@ -150,7 +150,10 @@ pub struct CliSessionRow {
     pub id: Uuid,
     pub token_prefix: String,
     pub email: String,
-    pub team_id: Uuid,
+    #[serde(default)]
+    pub team_id: Option<Uuid>,
+    #[serde(default)]
+    pub team_name: Option<String>,
     pub device_name: Option<String>,
     pub os: Option<String>,
     pub arch: Option<String>,
@@ -204,11 +207,14 @@ async fn run_login(ctx: &mut AppContext, args: LoginArgs) -> CliResult<()> {
     let flow = detect_flow(args.no_browser || args.device);
 
     let client = ctx.public_client()?;
+    // Only pin requested team_id on `/api/cli/auth/start` when explicitly passed via
+    // `--team` / `RIVER_TEAM`; otherwise leave the browser account/team selector unlocked
+    // so users on a team profile can re-login into a personal account or another team.
     let params = LoginParams {
         device_name,
         scope: args.scope,
         ttl_seconds,
-        team_id: ctx.explicit_team.or(ctx.resolved.team_id),
+        team_id: ctx.explicit_team,
         quiet: ctx.output.quiet,
     };
 
@@ -244,15 +250,23 @@ async fn run_login(ctx: &mut AppContext, args: LoginArgs) -> CliResult<()> {
             "  Email:      {}",
             crate::output::sanitize_terminal_text(&token_resp.email)
         );
-        println!(
-            "  Team:       {} ({})",
-            crate::output::sanitize_terminal_text(&token_resp.team_name),
-            token_resp.team_id
-        );
-        println!(
-            "  Role:       {}",
-            crate::output::sanitize_terminal_text(&token_resp.role)
-        );
+        if let Some(team_id) = token_resp.team_id {
+            match token_resp.team_name.as_deref().filter(|n| !n.is_empty()) {
+                Some(name) => println!(
+                    "  Team:       {} ({team_id})",
+                    crate::output::sanitize_terminal_text(name)
+                ),
+                None => println!("  Team:       {team_id}"),
+            }
+        } else {
+            println!("  Account:    Personal account");
+        }
+        if let Some(role) = token_resp.role.as_deref().filter(|r| !r.is_empty()) {
+            println!(
+                "  Role:       {}",
+                crate::output::sanitize_terminal_text(role)
+            );
+        }
         println!(
             "  Scope:      {}",
             crate::output::sanitize_terminal_text(&token_resp.scope)
@@ -283,7 +297,7 @@ async fn run_login_with_token(ctx: &mut AppContext) -> CliResult<()> {
     let client = ConsoleClient::new(
         ctx.resolved.console_url.clone(),
         Some(token.clone()),
-        ctx.explicit_team.or(ctx.resolved.team_id),
+        ctx.explicit_team,
         ctx.output.verbose,
     )?;
 
@@ -303,12 +317,12 @@ async fn run_login_with_token(ctx: &mut AppContext) -> CliResult<()> {
         session_id: session.map(|s| s.session_id),
         token_prefix: session.map(|s| s.token_prefix.clone()),
         email: me.email.clone(),
-        team_id: session
-            .map(|s| s.team_id)
-            .or(ctx.explicit_team)
-            .or(ctx.resolved.team_id),
+        team_id: match session {
+            Some(s) => s.team_id,
+            None => ctx.explicit_team.or(ctx.resolved.team_id),
+        },
         team_name: session.and_then(|s| s.team_name.clone()),
-        role: session.map(|s| s.role.clone()),
+        role: session.and_then(|s| s.role.clone()),
         scope: session.map(|s| s.scope.clone()),
         expires_at: session.map(|s| s.expires_at),
     };
@@ -357,8 +371,10 @@ async fn run_login_with_token(ctx: &mut AppContext) -> CliResult<()> {
                 ),
                 None => println!("  Team:       {team_id}"),
             }
+        } else if session.is_some() {
+            println!("  Account:    Personal account");
         }
-        if let Some(role) = &stored.role {
+        if let Some(role) = stored.role.as_deref().filter(|r| !r.is_empty()) {
             println!(
                 "  Role:       {}",
                 crate::output::sanitize_terminal_text(role)
@@ -383,9 +399,9 @@ fn persist_login(ctx: &mut AppContext, resp: &AuthTokenResponse) -> CliResult<()
         session_id: Some(resp.session_id),
         token_prefix: Some(resp.token_prefix.clone()),
         email: Some(resp.email.clone()),
-        team_id: Some(resp.team_id),
-        team_name: Some(resp.team_name.clone()),
-        role: Some(resp.role.clone()),
+        team_id: resp.team_id,
+        team_name: resp.team_name.clone(),
+        role: resp.role.clone(),
         scope: Some(resp.scope.clone()),
         expires_at: Some(resp.expires_at),
     };
@@ -397,7 +413,7 @@ fn persist_login(ctx: &mut AppContext, resp: &AuthTokenResponse) -> CliResult<()
         ctx.resolved.profile.clone(),
         ProfileConfig {
             console_url: ctx.resolved.origin.clone(),
-            team_id: Some(resp.team_id),
+            team_id: resp.team_id,
         },
     );
     ctx.config.save(&ctx.config_dir)?;
@@ -553,9 +569,18 @@ async fn run_status(ctx: &AppContext) -> CliResult<()> {
         "console_url": ctx.resolved.origin,
         "token_source": auth.source,
         "email": me.email,
-        "team_id": session.map(|s| s.team_id).or(auth.team_id),
-        "team_name": session.and_then(|s| s.team_name.as_deref()).or_else(|| stored.and_then(|s| s.team_name.as_deref())),
-        "role": session.map(|s| s.role.as_str()).or_else(|| stored.and_then(|s| s.role.as_deref())),
+        "team_id": match session {
+            Some(s) => s.team_id,
+            None => auth.team_id,
+        },
+        "team_name": match session {
+            Some(s) => s.team_name.as_deref(),
+            None => stored.and_then(|s| s.team_name.as_deref()),
+        },
+        "role": match session {
+            Some(s) => s.role.as_deref(),
+            None => stored.and_then(|s| s.role.as_deref()),
+        },
         "scope": session.map(|s| s.scope.as_str()).or_else(|| stored.and_then(|s| s.scope.as_deref())),
         "session_id": session.map(|s| s.session_id).or_else(|| stored.and_then(|s| s.session_id)),
         "token_prefix": session.map(|s| s.token_prefix.as_str()).or_else(|| stored.and_then(|s| s.token_prefix.as_deref())),
@@ -568,18 +593,23 @@ async fn run_status(ctx: &AppContext) -> CliResult<()> {
         println!("  Token Source: {}", auth.source.label());
         println!("  Email:        {}", fmt_opt_str(me.email.as_deref()));
         if let Some(s) = session {
-            match s.team_name.as_deref().filter(|n| !n.is_empty()) {
-                Some(name) => println!(
-                    "  Team:         {} ({})",
-                    crate::output::sanitize_terminal_text(name),
-                    s.team_id
-                ),
-                None => println!("  Team:         {}", s.team_id),
+            if let Some(team_id) = s.team_id {
+                match s.team_name.as_deref().filter(|n| !n.is_empty()) {
+                    Some(name) => println!(
+                        "  Team:         {} ({team_id})",
+                        crate::output::sanitize_terminal_text(name)
+                    ),
+                    None => println!("  Team:         {team_id}"),
+                }
+            } else {
+                println!("  Account:      Personal account");
             }
-            println!(
-                "  Role:         {}",
-                crate::output::sanitize_terminal_text(&s.role)
-            );
+            if let Some(role) = s.role.as_deref().filter(|r| !r.is_empty()) {
+                println!(
+                    "  Role:         {}",
+                    crate::output::sanitize_terminal_text(role)
+                );
+            }
             println!(
                 "  Scope:        {}",
                 crate::output::sanitize_terminal_text(&s.scope)
@@ -650,6 +680,7 @@ async fn run_sessions_list(ctx: &AppContext, args: SessionsListArgs) -> CliResul
             "ID",
             "Prefix",
             "Email",
+            "Account",
             "Device",
             "Scope",
             "Status",
@@ -666,6 +697,13 @@ async fn run_sessions_list(ctx: &AppContext, args: SessionsListArgs) -> CliResul
             } else {
                 "active"
             };
+            let account = match (s.team_id, s.team_name.as_deref().filter(|n| !n.is_empty())) {
+                (Some(tid), Some(name)) => {
+                    format!("{} ({tid})", crate::output::sanitize_terminal_text(name))
+                }
+                (Some(tid), None) => tid.to_string(),
+                (None, _) => "Personal account".to_string(),
+            };
             let device = match (&s.device_name, &s.os) {
                 (Some(d), Some(os)) => format!("{d} ({os})"),
                 (Some(d), None) => d.clone(),
@@ -676,6 +714,7 @@ async fn run_sessions_list(ctx: &AppContext, args: SessionsListArgs) -> CliResul
                 s.id.to_string(),
                 fmt_cli_token_prefix(&s.token_prefix),
                 s.email.clone(),
+                account,
                 device,
                 s.scope.clone(),
                 status.to_string(),

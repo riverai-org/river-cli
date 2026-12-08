@@ -449,7 +449,7 @@ async fn browser_pkce_loopback_flow_uses_exchange_only_and_verifies_state_and_pk
     .unwrap();
 
     assert_eq!(token_resp.token, TEST_TOKEN);
-    assert_eq!(token_resp.role, "owner");
+    assert_eq!(token_resp.role.as_deref(), Some("owner"));
 
     // Verify start request contract
     let start_body = captured_start.lock().unwrap().clone().unwrap();
@@ -1895,7 +1895,7 @@ async fn browser_loopback_callback_handles_split_tcp_writes() {
     .unwrap();
 
     assert_eq!(resp.token, TEST_TOKEN);
-    assert_eq!(resp.team_id, team_id);
+    assert_eq!(resp.team_id, Some(team_id));
 }
 
 #[tokio::test]
@@ -3097,9 +3097,9 @@ async fn security_hardening_canary_redaction_terminal_escaping_symlink_and_size_
         session_id: Uuid::new_v4(),
         token_prefix: "debug_ca".to_string(),
         email: "user@example.com".to_string(),
-        team_id,
-        team_name: "Example Team".to_string(),
-        role: "admin".to_string(),
+        team_id: Some(team_id),
+        team_name: Some("Example Team".to_string()),
+        role: Some("admin".to_string()),
         scope: "full".to_string(),
         expires_at: Utc::now(),
     };
@@ -3728,4 +3728,599 @@ async fn download_resume_atomic_part_416_mismatch_and_detail_escaping() {
             "hostile river_client module in caller CWD must NEVER be imported"
         );
     }
+}
+
+#[tokio::test]
+async fn personal_account_login_whoami_status_sessions_and_runs_list_with_team_parity() {
+    let tmp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let personal_token = "rvcli_personal_session_token_0123456789abcdef";
+    let personal_session_id = Uuid::new_v4();
+    let team_session_id = Uuid::new_v4();
+    let old_team_id = Uuid::parse_str(TEST_TEAM_ID).unwrap();
+
+    // Seed an earlier team login on `default` to verify a personal login clears
+    // stored team_id in BOTH credentials.toml and config.toml and sends NO X-River-Team.
+    seed_profile(
+        tmp.path(),
+        "default",
+        &server.uri(),
+        TEST_TOKEN,
+        old_team_id,
+    );
+
+    // 1. Browser PKCE exchange accepts personal response (`team_id/team_name/role: null`).
+    let browser_req_id = Uuid::new_v4();
+    let browser_server = MockServer::start().await;
+    let captured_start = Arc::new(Mutex::new(None::<Value>));
+    let captured_start_clone = captured_start.clone();
+    Mock::given(method("POST"))
+        .and(path("/api/cli/auth/start"))
+        .respond_with(move |req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            *captured_start_clone.lock().unwrap() = Some(body);
+            ResponseTemplate::new(201).set_body_json(json!({
+                "request_id": browser_req_id,
+                "user_code": "PERS-1234",
+                "verification_path": "/cli/authorize?code=PERS-1234",
+                "expires_in": 300,
+                "interval_seconds": 1
+            }))
+        })
+        .mount(&browser_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/cli/auth/exchange"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "token": personal_token,
+            "session_id": personal_session_id,
+            "token_prefix": "pers1234",
+            "email": "solo@example.com",
+            "team_id": null,
+            "team_name": null,
+            "role": null,
+            "scope": "full",
+            "expires_at": "2026-12-09T00:00:00Z"
+        })))
+        .mount(&browser_server)
+        .await;
+
+    let browser_client = ConsoleClient::new(
+        validate_console_url(&browser_server.uri()).unwrap(),
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    let captured_for_cb = captured_start.clone();
+    let browser_resp = run_browser_login(
+        &browser_client,
+        &LoginParams {
+            device_name: "solo-box".to_string(),
+            scope: AuthScope::Full,
+            ttl_seconds: None,
+            team_id: None,
+            quiet: true,
+        },
+        move |_verify_url| {
+            let start_body = captured_for_cb.lock().unwrap().clone().unwrap();
+            let port = start_body["callback_port"].as_u64().unwrap() as u16;
+            let state = start_body["state"].as_str().unwrap().to_string();
+            let target =
+                format!("http://127.0.0.1:{port}/callback?code=exch_personal&state={state}");
+            tokio::spawn(async move {
+                let _ = reqwest::Client::new().get(target).send().await;
+            });
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(browser_resp.team_id, None);
+    assert_eq!(browser_resp.team_name, None);
+    assert_eq!(browser_resp.role, None);
+
+    // 2. Device login (`auth login --device`) without `--team` from a seeded team profile MUST NOT
+    //    lock `/api/cli/auth/start` to the old team, clears previous team from both credentials.toml
+    //    and config.toml, and prints "Personal account".
+    let dev_req_id = Uuid::new_v4();
+    Mock::given(method("POST"))
+        .and(path("/api/cli/auth/start"))
+        .respond_with(move |req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert!(
+                body.get("team_id").is_none(),
+                "plain re-login without --team must not lock /api/cli/auth/start to old profile team: {body}"
+            );
+            ResponseTemplate::new(201).set_body_json(json!({
+                "request_id": dev_req_id,
+                "user_code": "SOLO-5678",
+                "verification_path": "/cli/authorize?code=SOLO-5678",
+                "poll_secret": "poll_secret_personal_abc",
+                "expires_in": 300,
+                "interval_seconds": 1
+            }))
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/cli/auth/poll"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "token": personal_token,
+            "session_id": personal_session_id,
+            "token_prefix": "pers1234",
+            "email": "solo@example.com",
+            "team_id": null,
+            "team_name": null,
+            "role": null,
+            "scope": "full",
+            "expires_at": "2026-12-09T00:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+
+    let out = river_bin(tmp.path())
+        .args(["auth", "login", "--device", "--console-url", &server.uri()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let login_human = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        login_human.contains("Personal account"),
+        "expected Personal account in login output:\n{login_human}"
+    );
+    assert!(
+        !login_human.contains("Role:"),
+        "null role should be omitted:\n{login_human}"
+    );
+
+    let creds = CredentialsStore::load(tmp.path()).unwrap();
+    let saved_cred = creds.profiles.get("default").unwrap();
+    assert_eq!(saved_cred.team_id, None);
+    assert_eq!(saved_cred.team_name, None);
+    assert_eq!(saved_cred.role, None);
+    let cfg = CliConfig::load(tmp.path()).unwrap();
+    assert_eq!(cfg.profiles.get("default").unwrap().team_id, None);
+
+    // 3. `whoami`, `auth status`, `auth sessions list`, and `runs list` MUST send NO X-River-Team
+    //    header for personal sessions and show "Personal account".
+    struct AssertNoTeamHeader {
+        body: Value,
+    }
+    impl Respond for AssertNoTeamHeader {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            assert!(
+                !request.headers.contains_key("x-river-team"),
+                "personal session must never send X-River-Team on {} (headers: {:?})",
+                request.url.path(),
+                request.headers
+            );
+            ResponseTemplate::new(200).set_body_json(self.body.clone())
+        }
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/api/me"))
+        .and(header("authorization", format!("Bearer {personal_token}")))
+        .respond_with(AssertNoTeamHeader {
+            body: json!({
+                "email": "solo@example.com",
+                "name": "Solo Dev",
+                "picture": null,
+                "authenticated": true,
+                "authorized": true,
+                "cli_session": {
+                    "session_id": personal_session_id,
+                    "token_prefix": "pers1234",
+                    "team_id": null,
+                    "team_name": null,
+                    "role": null,
+                    "scope": "full",
+                    "expires_at": "2026-12-09T00:00:00Z"
+                }
+            }),
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/cli/sessions"))
+        .and(header("authorization", format!("Bearer {personal_token}")))
+        .respond_with(AssertNoTeamHeader {
+            body: json!({
+                "sessions": [
+                    {
+                        "id": personal_session_id,
+                        "token_prefix": "pers1234",
+                        "email": "solo@example.com",
+                        "team_id": null,
+                        "device_name": "solo-laptop",
+                        "os": "linux",
+                        "arch": "aarch64",
+                        "cli_version": "0.1.1",
+                        "scope": "full",
+                        "created_ip": "127.0.0.1",
+                        "last_ip": "127.0.0.1",
+                        "created_at": "2026-12-08T00:00:00Z",
+                        "last_used_at": "2026-12-08T01:00:00Z",
+                        "expires_at": "2026-12-09T00:00:00Z",
+                        "revoked_at": null,
+                        "is_current": true
+                    },
+                    {
+                        "id": team_session_id,
+                        "token_prefix": "team5678",
+                        "email": "solo@example.com",
+                        "team_id": old_team_id,
+                        "device_name": "work-laptop",
+                        "os": "macos",
+                        "arch": "aarch64",
+                        "cli_version": "0.1.1",
+                        "scope": "read_only",
+                        "created_ip": "127.0.0.1",
+                        "last_ip": "127.0.0.1",
+                        "created_at": "2026-12-08T00:00:00Z",
+                        "last_used_at": null,
+                        "expires_at": "2026-12-09T00:00:00Z",
+                        "revoked_at": null,
+                        "is_current": false
+                    }
+                ]
+            }),
+        })
+        .mount(&server)
+        .await;
+
+    struct AssertNoTeamInRunsQuery;
+    impl Respond for AssertNoTeamInRunsQuery {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            assert!(
+                !request.headers.contains_key("x-river-team"),
+                "personal session must not send X-River-Team on runs query"
+            );
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            assert!(
+                body.get("team_id").is_none(),
+                "personal session must omit team_id from runs query body: {body}"
+            );
+            ResponseTemplate::new(200).set_body_json(json!({
+                "runs": [{
+                    "training_run_id": "run_personal_1",
+                    "name": "solo-sft",
+                    "base_model": "Qwen/Qwen3-8B",
+                    "status": "completed",
+                    "run_by": ["solo@example.com"],
+                    "created_at": "2026-12-08T00:00:00Z",
+                    "last_seen": "2026-12-08T01:00:00Z"
+                }],
+                "next_cursor": null
+            }))
+        }
+    }
+
+    Mock::given(method("POST"))
+        .and(path("/api/training/v2/runs/query"))
+        .and(header("authorization", format!("Bearer {personal_token}")))
+        .respond_with(AssertNoTeamInRunsQuery)
+        .mount(&server)
+        .await;
+
+    // `whoami` human + JSON
+    let out = river_bin(tmp.path()).args(["whoami"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let whoami_human = String::from_utf8_lossy(&out.stdout);
+    assert!(whoami_human.contains("Personal account"), "{whoami_human}");
+    assert!(!whoami_human.contains("Role:"), "{whoami_human}");
+
+    let out = river_bin(tmp.path())
+        .args(["whoami", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let whoami_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(whoami_json["cli_session"]["team_id"].is_null());
+    assert!(whoami_json["cli_session"]["team_name"].is_null());
+    assert!(whoami_json["cli_session"]["role"].is_null());
+
+    // `auth status` human + JSON
+    let out = river_bin(tmp.path())
+        .args(["auth", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let status_human = String::from_utf8_lossy(&out.stdout);
+    assert!(status_human.contains("Personal account"), "{status_human}");
+    assert!(!status_human.contains("Role:"), "{status_human}");
+
+    let out = river_bin(tmp.path())
+        .args(["auth", "status", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let status_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(status_json["team_id"].is_null());
+    assert!(status_json["team_name"].is_null());
+    assert!(status_json["role"].is_null());
+
+    // `auth sessions list` human + JSON
+    let out = river_bin(tmp.path())
+        .args(["auth", "sessions", "list"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let sessions_human = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        sessions_human.contains("Personal account"),
+        "{sessions_human}"
+    );
+    assert!(
+        sessions_human.contains(&old_team_id.to_string()),
+        "{sessions_human}"
+    );
+
+    let out = river_bin(tmp.path())
+        .args(["auth", "sessions", "list", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let sessions_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(sessions_json["sessions"][0]["team_id"].is_null());
+    assert_eq!(
+        sessions_json["sessions"][1]["team_id"],
+        old_team_id.to_string()
+    );
+
+    // `runs list` succeeds with no team_id and no X-River-Team header
+    let out = river_bin(tmp.path())
+        .args(["runs", "list", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let runs_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(runs_json["runs"][0]["training_run_id"], "run_personal_1");
+
+    // 4. `auth login --with-token` importing a personal token onto a profile with a previous team
+    //    must not send the stale X-River-Team header and must clear stored team_id.
+    seed_profile(
+        tmp.path(),
+        "default",
+        &server.uri(),
+        TEST_TOKEN,
+        old_team_id,
+    );
+    let out = river_bin(tmp.path())
+        .args([
+            "auth",
+            "login",
+            "--with-token",
+            "--console-url",
+            &server.uri(),
+        ])
+        .write_stdin(format!("{personal_token}\n"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let wt_human = String::from_utf8_lossy(&out.stdout);
+    assert!(wt_human.contains("Personal account"), "{wt_human}");
+    let creds = CredentialsStore::load(tmp.path()).unwrap();
+    assert_eq!(creds.profiles.get("default").unwrap().team_id, None);
+    let cfg = CliConfig::load(tmp.path()).unwrap();
+    assert_eq!(cfg.profiles.get("default").unwrap().team_id, None);
+
+    // 5. Personal `RIVER_CLI_TOKEN` over a profile with a saved team MUST NOT inherit the
+    //    profile's team_id (no X-River-Team header and no team_id in runs list body).
+    seed_profile(
+        tmp.path(),
+        "default",
+        &server.uri(),
+        TEST_TOKEN,
+        old_team_id,
+    );
+    for args in [
+        vec!["whoami", "--json"],
+        vec!["auth", "status", "--json"],
+        vec!["auth", "sessions", "list", "--json"],
+        vec!["runs", "list", "--json"],
+    ] {
+        let out = river_bin(tmp.path())
+            .env("RIVER_CLI_TOKEN", personal_token)
+            .env("RIVER_CLI_TOKEN_ORIGIN", server.uri())
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "env personal token failed for {args:?}: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 6. Stored personal credentials (`session_id: Some`, `team_id: None`) with a stale `team_id`
+    //    remaining ONLY in config.toml MUST NOT send X-River-Team or body team_id on requests,
+    //    and `context show`/`context list` must report team_id: null.
+    let mut store = CredentialsStore::load(tmp.path()).unwrap();
+    store
+        .upsert_profile(
+            tmp.path(),
+            "default",
+            StoredCredential {
+                token: personal_token.to_string(),
+                origin: server.uri(),
+                session_id: Some(personal_session_id),
+                token_prefix: Some("pers1234".to_string()),
+                email: Some("solo@example.com".to_string()),
+                team_id: None,
+                team_name: None,
+                role: None,
+                scope: Some("full".to_string()),
+                expires_at: Some(Utc::now() + chrono::Duration::hours(12)),
+            },
+        )
+        .unwrap();
+    for args in [vec!["whoami", "--json"], vec!["runs", "list", "--json"]] {
+        let out = river_bin(tmp.path()).args(&args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stored personal session with stale config.toml team failed for {args:?}: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let show_out = river_bin(tmp.path())
+        .args(["context", "show", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(show_out.status.code(), Some(0));
+    let show_json: Value = serde_json::from_slice(&show_out.stdout).unwrap();
+    assert!(
+        show_json["team_id"].is_null(),
+        "context show must not fall back to stale config team: {show_json}"
+    );
+
+    let list_out = river_bin(tmp.path())
+        .args(["context", "list", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(list_out.status.code(), Some(0));
+    let list_json: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    let default_row = list_json["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "default")
+        .unwrap();
+    assert!(
+        default_row["team_id"].is_null(),
+        "context list must not fall back to stale config team: {default_row}"
+    );
+
+    // 7. Team `RIVER_CLI_TOKEN` WITHOUT `--team` resolves its own pinned team via header-free
+    //    `/api/me` and sends the matching X-River-Team header and runs query team_id — even
+    //    over a profile with a DIFFERENT saved team or an empty config directory!
+    let env_team_id = Uuid::new_v4();
+    let env_team_token = "rvcli_env_team_session_token_abcdef0123456789";
+    Mock::given(method("GET"))
+        .and(path("/api/me"))
+        .and(header("authorization", format!("Bearer {env_team_token}")))
+        .respond_with(AssertNoTeamHeader {
+            body: json!({
+                "email": "team@example.com",
+                "name": "Team Dev",
+                "picture": null,
+                "authenticated": true,
+                "authorized": true,
+                "cli_session": {
+                    "session_id": team_session_id,
+                    "token_prefix": "team5678",
+                    "team_id": env_team_id,
+                    "team_name": "Env Team",
+                    "role": "owner",
+                    "scope": "full",
+                    "expires_at": "2026-12-09T00:00:00Z"
+                }
+            }),
+        })
+        .mount(&server)
+        .await;
+
+    struct AssertExactTeamInRunsQuery {
+        expected_team: Uuid,
+    }
+    impl Respond for AssertExactTeamInRunsQuery {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let hdr = request
+                .headers
+                .get("x-river-team")
+                .and_then(|v| v.to_str().ok());
+            assert_eq!(
+                hdr,
+                Some(self.expected_team.to_string().as_str()),
+                "team RIVER_CLI_TOKEN must send its own pinned X-River-Team header"
+            );
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(
+                body["team_id"],
+                self.expected_team.to_string(),
+                "team RIVER_CLI_TOKEN must send its own pinned team_id in runs query body"
+            );
+            ResponseTemplate::new(200).set_body_json(json!({
+                "runs": [{
+                    "training_run_id": "run_env_team_1",
+                    "name": "team-sft",
+                    "base_model": "Qwen/Qwen3-8B",
+                    "status": "completed",
+                    "run_by": ["team@example.com"],
+                    "created_at": "2026-12-08T00:00:00Z",
+                    "last_seen": "2026-12-08T01:00:00Z"
+                }],
+                "next_cursor": null
+            }))
+        }
+    }
+
+    Mock::given(method("POST"))
+        .and(path("/api/training/v2/runs/query"))
+        .and(header("authorization", format!("Bearer {env_team_token}")))
+        .respond_with(AssertExactTeamInRunsQuery {
+            expected_team: env_team_id,
+        })
+        .mount(&server)
+        .await;
+
+    // 7a. Team RIVER_CLI_TOKEN over a profile seeded with a DIFFERENT team (`old_team_id`)
+    seed_profile(
+        tmp.path(),
+        "default",
+        &server.uri(),
+        TEST_TOKEN,
+        old_team_id,
+    );
+    let out_env_team = river_bin(tmp.path())
+        .env("RIVER_CLI_TOKEN", env_team_token)
+        .env("RIVER_CLI_TOKEN_ORIGIN", server.uri())
+        .args(["runs", "list", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_env_team.status.code(),
+        Some(0),
+        "team RIVER_CLI_TOKEN over different profile failed: stderr={}",
+        String::from_utf8_lossy(&out_env_team.stderr)
+    );
+    let runs_env_team: Value = serde_json::from_slice(&out_env_team.stdout).unwrap();
+    assert_eq!(
+        runs_env_team["runs"][0]["training_run_id"],
+        "run_env_team_1"
+    );
+
+    // 7b. Team RIVER_CLI_TOKEN in a brand-new empty config directory (no config.toml at all)
+    let empty_cfg = TempDir::new().unwrap();
+    let out_empty = river_bin(empty_cfg.path())
+        .env("RIVER_CLI_TOKEN", env_team_token)
+        .env("RIVER_CLI_TOKEN_ORIGIN", server.uri())
+        .args(["runs", "list", "--console-url", &server.uri(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_empty.status.code(),
+        Some(0),
+        "team RIVER_CLI_TOKEN with empty config dir failed: stderr={}",
+        String::from_utf8_lossy(&out_empty.stderr)
+    );
 }

@@ -62,13 +62,16 @@ fn run_show(ctx: &AppContext) -> CliResult<()> {
     let profile_configured =
         ctx.config.profiles.contains_key(&ctx.resolved.profile) || stored.is_some();
 
+    let effective_team_id = crate::credentials::resolved_stored_team_id(
+        stored,
+        ctx.resolved.team_id,
+        ctx.explicit_team,
+    );
     let out = json!({
         "profile": ctx.resolved.profile,
         "profile_configured": profile_configured,
         "console_url": ctx.resolved.origin,
-        "team_id": ctx.explicit_team
-            .or_else(|| stored.and_then(|s| s.team_id))
-            .or(ctx.resolved.team_id),
+        "team_id": effective_team_id,
         "config_dir": ctx.config_dir.display().to_string(),
         "has_stored_credentials": stored.is_some(),
         "stored_origin": stored.map(|s| s.origin.as_str()),
@@ -89,11 +92,7 @@ fn run_show(ctx: &AppContext) -> CliResult<()> {
             );
         }
         println!("Console URL: {}", ctx.resolved.origin);
-        if let Some(tid) = ctx
-            .explicit_team
-            .or_else(|| stored.and_then(|s| s.team_id))
-            .or(ctx.resolved.team_id)
-        {
+        if let Some(tid) = effective_team_id {
             println!("Team ID:     {tid}");
         } else {
             println!("Team ID:     -");
@@ -131,9 +130,8 @@ fn run_list(ctx: &AppContext) -> CliResult<()> {
             .map(|c| c.console_url.clone())
             .or_else(|| cred.map(|c| c.origin.clone()))
             .unwrap_or_else(|| DEFAULT_CONSOLE_URL.to_string());
-        let team_id = cred
-            .and_then(|c| c.team_id)
-            .or_else(|| cfg.and_then(|c| c.team_id));
+        let team_id =
+            crate::credentials::resolved_stored_team_id(cred, cfg.and_then(|c| c.team_id), None);
         let active = name == ctx.config.active_profile;
         rows.push(json!({
             "name": name,

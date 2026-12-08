@@ -6,7 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use indicatif::{ProgressBar, ProgressStyle};
@@ -91,6 +91,8 @@ pub struct ConsoleClient {
     base_url: Url,
     token: Option<String>,
     team_id: Option<Uuid>,
+    resolve_env_team: bool,
+    resolved_env_team: Arc<tokio::sync::OnceCell<Option<Uuid>>>,
     verbose: bool,
 }
 
@@ -100,6 +102,7 @@ impl std::fmt::Debug for ConsoleClient {
             .field("base_url", &self.base_url)
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
             .field("team_id", &self.team_id)
+            .field("resolve_env_team", &self.resolve_env_team)
             .field("verbose", &self.verbose)
             .finish()
     }
@@ -133,8 +136,70 @@ impl ConsoleClient {
             base_url,
             token,
             team_id,
+            resolve_env_team: false,
+            resolved_env_team: Arc::new(tokio::sync::OnceCell::new()),
             verbose,
         })
+    }
+
+    /// Enable lazy header-free `/api/me` resolution for an environment `RIVER_CLI_TOKEN`
+    /// that did not specify an explicit `--team` / `RIVER_TEAM` override.
+    pub fn with_env_team_resolution(mut self) -> Self {
+        self.resolve_env_team = true;
+        self
+    }
+
+    /// Resolve the effective `team_id` for this client, querying header-free `/api/me` once
+    /// when using an un-overridden `RIVER_CLI_TOKEN` so team tokens send their own pinned
+    /// `X-River-Team` and personal tokens send none.
+    pub async fn resolve_effective_team_id(&self) -> CliResult<Option<Uuid>> {
+        if self.team_id.is_some() || !self.resolve_env_team || self.token.is_none() {
+            return Ok(self.team_id);
+        }
+        let resolved = self
+            .resolved_env_team
+            .get_or_try_init(|| async {
+                let raw = self
+                    .send_raw_with_team(
+                        Method::GET,
+                        "/api/me",
+                        &[],
+                        &HeaderMap::new(),
+                        None,
+                        None,
+                        true,
+                        None,
+                    )
+                    .await?;
+                if !raw.status.is_success() {
+                    return Err(http_response_to_error(&raw));
+                }
+                let val: Value = serde_json::from_slice(&raw.body).map_err(|err| {
+                    CliError::network(
+                        "invalid_response_json",
+                        format!(
+                            "Failed parsing /api/me response while resolving token scope: {err}"
+                        ),
+                        None,
+                    )
+                })?;
+                let team_id = val
+                    .get("cli_session")
+                    .and_then(|s| s.get("team_id"))
+                    .and_then(Value::as_str)
+                    .map(Uuid::parse_str)
+                    .transpose()
+                    .map_err(|err| {
+                        CliError::network(
+                            "invalid_response_json",
+                            format!("Invalid team_id UUID in /api/me response: {err}"),
+                            None,
+                        )
+                    })?;
+                Ok::<Option<Uuid>, CliError>(team_id)
+            })
+            .await?;
+        Ok(*resolved)
     }
 
     fn emit_response_warnings(&self, resp_headers: &HeaderMap) {
@@ -185,6 +250,41 @@ impl ConsoleClient {
         include_team: bool,
     ) -> CliResult<RawResponse> {
         let url = build_safe_api_url(&self.base_url, api_path, query)?;
+        let effective_team = if !include_team || !include_auth {
+            None
+        } else if self.team_id.is_some() {
+            self.team_id
+        } else if self.resolve_env_team && url.path() != "/api/me" {
+            self.resolve_effective_team_id().await?
+        } else {
+            None
+        };
+        self.send_raw_with_team(
+            method,
+            api_path,
+            query,
+            extra_headers,
+            body,
+            content_type,
+            include_auth,
+            effective_team,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_raw_with_team(
+        &self,
+        method: Method,
+        api_path: &str,
+        query: &[(String, String)],
+        extra_headers: &HeaderMap,
+        body: Option<Vec<u8>>,
+        content_type: Option<&str>,
+        include_auth: bool,
+        team_id: Option<Uuid>,
+    ) -> CliResult<RawResponse> {
+        let url = build_safe_api_url(&self.base_url, api_path, query)?;
 
         let mut headers = HeaderMap::new();
         if include_auth && let Some(ref token) = self.token {
@@ -197,7 +297,7 @@ impl ConsoleClient {
             })?;
             headers.insert(AUTHORIZATION, value);
         }
-        if include_team && let Some(team_id) = self.team_id {
+        if let Some(team_id) = team_id {
             let value = HeaderValue::from_str(&team_id.to_string()).map_err(|_| {
                 CliError::usage("invalid_team_header", "Invalid team UUID header.", None)
             })?;
@@ -628,6 +728,7 @@ impl ConsoleClient {
     {
         let url = build_safe_api_url(&self.base_url, api_path, query)?;
 
+        let effective_team = self.resolve_effective_team_id().await?;
         let mut headers = HeaderMap::new();
         if let Some(ref token) = self.token {
             let value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
@@ -639,7 +740,7 @@ impl ConsoleClient {
             })?;
             headers.insert(AUTHORIZATION, value);
         }
-        if let Some(team_id) = self.team_id {
+        if let Some(team_id) = effective_team {
             let value = HeaderValue::from_str(&team_id.to_string()).map_err(|_| {
                 CliError::usage("invalid_team_header", "Invalid team UUID header.", None)
             })?;

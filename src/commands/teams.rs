@@ -138,7 +138,11 @@ pub async fn run(ctx: &AppContext, args: TeamsArgs) -> CliResult<()> {
 
 async fn run_get(ctx: &AppContext, args: TeamGetArgs) -> CliResult<()> {
     let (client, auth) = ctx.authed_client()?;
-    let team_id = ctx.require_team_id(&auth, args.id)?;
+    let resolved_team = match args.id {
+        Some(id) => Some(id),
+        None => client.resolve_effective_team_id().await?,
+    };
+    let team_id = ctx.require_team_id(&auth, resolved_team)?;
     let path = format!("/api/teams/{team_id}");
 
     let raw: Value = client.get_json(&path).await?;
@@ -181,7 +185,8 @@ async fn run_get(ctx: &AppContext, args: TeamGetArgs) -> CliResult<()> {
 
 async fn run_members_list(ctx: &AppContext, args: TeamMembersListArgs) -> CliResult<()> {
     let (client, auth) = ctx.authed_client()?;
-    let team_id = ctx.require_team_id(&auth, None)?;
+    let resolved_team = client.resolve_effective_team_id().await?;
+    let team_id = ctx.require_team_id(&auth, resolved_team)?;
     let path = format!("/api/teams/{team_id}/members");
     let query = if args.fresh {
         vec![("fresh".to_string(), "true".to_string())]
@@ -220,7 +225,8 @@ async fn run_members_list(ctx: &AppContext, args: TeamMembersListArgs) -> CliRes
 
 async fn run_invites_list(ctx: &AppContext) -> CliResult<()> {
     let (client, auth) = ctx.authed_client()?;
-    let team_id = ctx.require_team_id(&auth, None)?;
+    let resolved_team = client.resolve_effective_team_id().await?;
+    let team_id = ctx.require_team_id(&auth, resolved_team)?;
     let path = format!("/api/teams/{team_id}/invitations");
 
     let raw: Value = client.get_json(&path).await?;

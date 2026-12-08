@@ -243,9 +243,12 @@ pub struct AuthTokenResponse {
     pub session_id: Uuid,
     pub token_prefix: String,
     pub email: String,
-    pub team_id: Uuid,
-    pub team_name: String,
-    pub role: String,
+    #[serde(default)]
+    pub team_id: Option<Uuid>,
+    #[serde(default)]
+    pub team_name: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
     pub scope: String,
     pub expires_at: DateTime<Utc>,
 }
