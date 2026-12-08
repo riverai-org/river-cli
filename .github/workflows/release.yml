@@ -1,0 +1,727 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Release action: validate packages (and signs/notarizes when Apple secrets exist); publish cuts a GitHub Release and updates Homebrew (requires a v* tag)."
+        type: choice
+        default: validate
+        options:
+          - validate
+          - publish
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ (github.event_name == 'push' || inputs.action == 'publish') && 'river-cli-release-publish' || format('river-cli-release-validate-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+jobs:
+  verify-ref:
+    name: Verify release ref
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      mode: ${{ steps.check.outputs.mode }}
+      is_prerelease: ${{ steps.check.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Verify ref, ancestry, and version
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          ACTION_INPUT: ${{ inputs.action }}
+        run: |
+          set -euo pipefail
+          basic="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::$basic"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraHeader" \
+            GIT_CONFIG_VALUE_0="Authorization: Basic ${basic}" \
+            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "::error::HEAD ($(git rev-parse HEAD)) is not an ancestor of origin/main" >&2
+            exit 1
+          fi
+
+          version="$(python3 -c '
+          import pathlib, re, tomllib
+          data = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          ver = data["package"]["version"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?", ver) or ".." in ver:
+              raise SystemExit(f"Invalid Cargo.toml version: {ver!r}")
+          print(ver)
+          ')"
+          expected_tag="v${version}"
+
+          case "$EVENT_NAME" in
+            push)
+              case "$GITHUB_REF" in
+                refs/tags/v*)
+                  actual_tag="${GITHUB_REF#refs/tags/}"
+                  if [ "$actual_tag" != "$expected_tag" ]; then
+                    echo "::error::Tag ${actual_tag} does not match Cargo.toml version ${version} (expected ${expected_tag})" >&2
+                    exit 1
+                  fi
+                  mode="publish"
+                  tag="$actual_tag"
+                  ;;
+                *)
+                  echo "::error::Tag push releases require refs/tags/v* (got ${GITHUB_REF})" >&2
+                  exit 1
+                  ;;
+              esac
+              ;;
+            workflow_dispatch)
+              if [ "$ACTION_INPUT" = "publish" ]; then
+                case "$GITHUB_REF" in
+                  refs/tags/v*)
+                    actual_tag="${GITHUB_REF#refs/tags/}"
+                    if [ "$actual_tag" != "$expected_tag" ]; then
+                      echo "::error::Tag ${actual_tag} does not match Cargo.toml version ${version} (expected ${expected_tag})" >&2
+                      exit 1
+                    fi
+                    mode="publish"
+                    tag="$actual_tag"
+                    ;;
+                  *)
+                    echo "::error::Refusing workflow_dispatch publish on ${GITHUB_REF}; publish must run from a protected v* tag" >&2
+                    exit 1
+                    ;;
+                esac
+              elif [ "$ACTION_INPUT" = "validate" ] || [ -z "$ACTION_INPUT" ]; then
+                case "$GITHUB_REF" in
+                  refs/tags/v*)
+                    actual_tag="${GITHUB_REF#refs/tags/}"
+                    if [ "$actual_tag" != "$expected_tag" ]; then
+                      echo "::error::Tag ${actual_tag} does not match Cargo.toml version ${version} (expected ${expected_tag})" >&2
+                      exit 1
+                    fi
+                    ;;
+                esac
+                mode="validate"
+                tag="$expected_tag"
+              else
+                echo "::error::Unsupported release action: ${ACTION_INPUT}" >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::Unsupported event: ${EVENT_NAME}" >&2
+              exit 1
+              ;;
+          esac
+
+          is_prerelease="false"
+          case "$version" in
+            *-*) is_prerelease="true" ;;
+          esac
+
+          {
+            echo "version=${version}"
+            echo "tag=${tag}"
+            echo "mode=${mode}"
+            echo "is_prerelease=${is_prerelease}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Verified ${tag} (version=${version}, mode=${mode}, prerelease=${is_prerelease})"
+
+  build-linux:
+    name: Build Linux binaries (glibc 2.31)
+    needs: [verify-ref]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain and Linux targets
+        run: |
+          set -euo pipefail
+          rustc --version
+          pinned=$(rustup show active-toolchain | cut -d' ' -f1)
+          rustup toolchain list | cut -d' ' -f1 | while read -r toolchain; do
+            [ "$toolchain" = "$pinned" ] || rustup toolchain uninstall "$toolchain"
+          done
+          rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+          rustup toolchain list
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: "0.13.5"
+          checksum: "f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f"
+
+      - name: Cross-build Linux x86_64 and aarch64 binaries
+        env:
+          EXPECTED_VERSION: ${{ needs.verify-ref.outputs.version }}
+        run: |
+          set -euo pipefail
+          zigbuild_reqs="$RUNNER_TEMP/zigbuild-requirements.txt"
+          cat > "$zigbuild_reqs" <<'EOF'
+          cargo-zigbuild==0.23.4 \
+            --hash=sha256:0a149a2a07b9513d422efa9cc23e1add9741f08abe86845fa418eaeb4cca7931
+          ziglang==0.16.0 \
+            --hash=sha256:9fcda73f62b851dd72a54b710ad40a209896db14cfb13649e62191243556342b
+          EOF
+          uv venv "$RUNNER_TEMP/zigbuild-venv"
+          uv pip install \
+            --python "$RUNNER_TEMP/zigbuild-venv/bin/python" \
+            --require-hashes \
+            --only-binary :all: \
+            -r "$zigbuild_reqs"
+
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            PATH="$RUNNER_TEMP/zigbuild-venv/bin:$PATH" \
+              cargo-zigbuild zigbuild --release --locked --bin river --target "${target}.2.31"
+          done
+
+          file -b target/x86_64-unknown-linux-gnu/release/river | grep -q '^ELF 64-bit LSB .* x86-64'
+          file -b target/aarch64-unknown-linux-gnu/release/river | grep -q '^ELF 64-bit LSB .* ARM aarch64'
+
+          ver="$(./target/x86_64-unknown-linux-gnu/release/river --version)"
+          echo "x86_64 binary version: ${ver}"
+          case "$ver" in
+            *"${EXPECTED_VERSION}"*) ;;
+            *)
+              echo "::error::Unexpected x86_64 binary version output: ${ver}" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Upload Linux x86_64 binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: river-x86_64-unknown-linux-gnu
+          path: target/x86_64-unknown-linux-gnu/release/river
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload Linux aarch64 binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: river-aarch64-unknown-linux-gnu
+          path: target/aarch64-unknown-linux-gnu/release/river
+          if-no-files-found: error
+          retention-days: 1
+
+  smoke-linux-arm64:
+    name: Smoke test Linux aarch64 binary
+    needs: [verify-ref, build-linux]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Download Linux aarch64 binary
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: river-aarch64-unknown-linux-gnu
+          path: ${{ runner.temp }}/bin
+
+      - name: Run native ARM64 smoke test
+        env:
+          EXPECTED_VERSION: ${{ needs.verify-ref.outputs.version }}
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin/river"
+          chmod 0755 "$bin"
+          ver="$("$bin" --version)"
+          echo "aarch64 binary version: ${ver}"
+          case "$ver" in
+            *"${EXPECTED_VERSION}"*) ;;
+            *)
+              echo "::error::Unexpected aarch64 binary version output: ${ver}" >&2
+              exit 1
+              ;;
+          esac
+          "$bin" --help > /dev/null
+
+  build-macos:
+    name: Build macOS binaries
+    needs: [verify-ref]
+    runs-on: macos-26
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain and macOS targets
+        run: |
+          set -euo pipefail
+          rustc --version
+          pinned=$(rustup show active-toolchain | cut -d' ' -f1)
+          rustup toolchain list | cut -d' ' -f1 | while read -r toolchain; do
+            [ "$toolchain" = "$pinned" ] || rustup toolchain uninstall "$toolchain"
+          done
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          rustup toolchain list
+
+      - name: Build macOS aarch64 and x86_64 binaries
+        env:
+          EXPECTED_VERSION: ${{ needs.verify-ref.outputs.version }}
+        run: |
+          set -euo pipefail
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --bin river --target "$target"
+          done
+
+          file -b target/aarch64-apple-darwin/release/river | grep -q 'Mach-O 64-bit executable arm64'
+          file -b target/x86_64-apple-darwin/release/river | grep -q 'Mach-O 64-bit executable x86_64'
+
+          ver="$(./target/aarch64-apple-darwin/release/river --version)"
+          echo "macOS arm64 binary version: ${ver}"
+          case "$ver" in
+            *"${EXPECTED_VERSION}"*) ;;
+            *)
+              echo "::error::Unexpected macOS binary version output: ${ver}" >&2
+              exit 1
+              ;;
+          esac
+          ./target/aarch64-apple-darwin/release/river --help > /dev/null
+
+      - name: Upload macOS aarch64 binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: river-aarch64-apple-darwin
+          path: target/aarch64-apple-darwin/release/river
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload macOS x86_64 binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: river-x86_64-apple-darwin
+          path: target/x86_64-apple-darwin/release/river
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: Sign, package, and publish release
+    needs: [verify-ref, build-linux, smoke-linux-arm64, build-macos]
+    runs-on: macos-26
+    timeout-minutes: 60
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      RELEASE_VERSION: ${{ needs.verify-ref.outputs.version }}
+      RELEASE_TAG: ${{ needs.verify-ref.outputs.tag }}
+      RELEASE_MODE: ${{ needs.verify-ref.outputs.mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Re-verify ancestry and version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          basic="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::$basic"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraHeader" \
+            GIT_CONFIG_VALUE_0="Authorization: Basic ${basic}" \
+            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "::error::Refusing release: HEAD ($(git rev-parse HEAD)) is not an ancestor of origin/main" >&2
+            exit 1
+          fi
+
+          cargo_version="$(python3 -c '
+          import pathlib, re
+          text = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          try:
+              import tomllib
+              print(tomllib.loads(text)["package"]["version"])
+          except ModuleNotFoundError:
+              in_pkg = False
+              for line in text.splitlines():
+                  s = line.strip()
+                  if s.startswith("["):
+                      in_pkg = s == "[package]"
+                      continue
+                  if in_pkg:
+                      m = re.match(r"^version\s*=\s*\"([^\"]+)\"", s)
+                      if m:
+                          print(m.group(1))
+                          break
+              else:
+                  raise SystemExit("version not found in [package]")
+          ')"
+          if [ "$cargo_version" != "$RELEASE_VERSION" ]; then
+            echo "::error::Cargo.toml version (${cargo_version}) != verified version (${RELEASE_VERSION})" >&2
+            exit 1
+          fi
+          if [ "$RELEASE_MODE" = "publish" ] && [ "$GITHUB_REF" != "refs/tags/${RELEASE_TAG}" ]; then
+            echo "::error::Publish requires GITHUB_REF=refs/tags/${RELEASE_TAG} (got ${GITHUB_REF})" >&2
+            exit 1
+          fi
+
+      - name: Download Linux x86_64 binary
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: river-x86_64-unknown-linux-gnu
+          path: ${{ runner.temp }}/binaries/x86_64-unknown-linux-gnu
+
+      - name: Download Linux aarch64 binary
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: river-aarch64-unknown-linux-gnu
+          path: ${{ runner.temp }}/binaries/aarch64-unknown-linux-gnu
+
+      - name: Download macOS aarch64 binary
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: river-aarch64-apple-darwin
+          path: ${{ runner.temp }}/binaries/aarch64-apple-darwin
+
+      - name: Download macOS x86_64 binary
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: river-x86_64-apple-darwin
+          path: ${{ runner.temp }}/binaries/x86_64-apple-darwin
+
+      - name: Check Apple signing configuration
+        id: signing_check
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_ID: ${{ secrets.APPLE_NOTARY_ID }}
+          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for name in \
+            APPLE_CERTIFICATE_P12_BASE64 \
+            APPLE_CERTIFICATE_PASSWORD \
+            APPLE_NOTARY_ID \
+            APPLE_NOTARY_PASSWORD \
+            APPLE_TEAM_ID \
+            APPLE_SIGNING_IDENTITY; do
+            [ -n "${!name:-}" ] || missing+=("$name")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            if [ "$RELEASE_MODE" = "publish" ]; then
+              echo "::error::Missing required Apple signing secrets or variables: ${missing[*]}" >&2
+              exit 1
+            fi
+            echo "::notice title=Apple signing skipped::Missing secrets or variables: ${missing[*]}. Packaging unsigned macOS binaries for validate mode."
+            echo "sign=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "sign=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Sign and notarize macOS binaries
+        if: steps.signing_check.outputs.sign == 'true'
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_ID: ${{ secrets.APPLE_NOTARY_ID }}
+          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+
+          retry_apple() {
+            local label=$1 attempt status
+            shift
+            for attempt in 1 2 3; do
+              status=0
+              "$@" || status=$?
+              if [ "$status" -eq 0 ]; then
+                return 0
+              fi
+              if [ "$attempt" -lt 3 ]; then
+                echo "${label} failed (attempt ${attempt}/3, exit ${status}); retrying in $((attempt * 5))s" >&2
+                sleep $((attempt * 5))
+              else
+                echo "${label} failed after 3 attempts (exit ${status})" >&2
+                return "$status"
+              fi
+            done
+          }
+
+          notarize_artifact() {
+            local label=$1 target=$2 profile=$3 output=$4 attempt status
+            for attempt in 1 2 3; do
+              rm -f "$output"
+              status=0
+              xcrun notarytool submit "$target" \
+                --keychain-profile "$profile" --keychain "$keychain" \
+                --wait --timeout 30m --output-format json > "$output" || status=$?
+              if [ "$status" -eq 0 ] && jq -e 'type == "object" and .status == "Accepted"' "$output" > /dev/null 2>&1; then
+                return 0
+              fi
+              if jq -e 'type == "object" and (.status == "Invalid" or .status == "Rejected")' "$output" > /dev/null 2>&1; then
+                echo "${label} notarization rejected: $(cat "$output")" >&2
+                return 1
+              fi
+              if [ "$status" -eq 0 ] && jq -e 'type == "object" and (.status | type == "string" and length > 0)' "$output" > /dev/null 2>&1; then
+                echo "${label} notarization rejected: $(cat "$output")" >&2
+                return 1
+              fi
+              if [ "$status" -eq 0 ]; then
+                status=1
+              fi
+              if [ -s "$output" ]; then
+                echo "${label} notarization output:" >&2
+                cat "$output" >&2
+                printf '\n' >&2
+              fi
+              if [ "$attempt" -lt 3 ]; then
+                echo "${label} notarization failed (attempt ${attempt}/3, exit ${status}); retrying in $((attempt * 5))s" >&2
+                sleep $((attempt * 5))
+              else
+                echo "${label} notarization failed after 3 attempts (exit ${status})" >&2
+                return "$status"
+              fi
+            done
+          }
+
+          umask 077
+          p12="$RUNNER_TEMP/certificate.p12"
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          echo "SIGNING_P12=${p12}" >> "$GITHUB_ENV"
+          echo "SIGNING_KEYCHAIN=${keychain}" >> "$GITHUB_ENV"
+
+          printf '%s' "$APPLE_CERTIFICATE_P12_BASE64" | tr -d '[:space:]' | base64 --decode > "$p12"
+          keychain_password="$(uuidgen)"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+
+          search=()
+          while IFS= read -r entry; do
+            entry=${entry#*\"}
+            search+=("${entry%\"}")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$keychain" ${search[@]+"${search[@]}"}
+
+          security import "$p12" -k "$keychain" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          rm -f "$p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$keychain_password" "$keychain" > /dev/null
+          security find-identity -v -p codesigning "$keychain" | grep -F "\"$APPLE_SIGNING_IDENTITY\""
+
+          retry_apple "notarytool store-credentials" \
+            xcrun notarytool store-credentials river-cli-ci \
+            --apple-id "$APPLE_NOTARY_ID" --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_NOTARY_PASSWORD" --keychain "$keychain"
+          umask 022
+
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            bin="$RUNNER_TEMP/binaries/${target}/river"
+            chmod 0755 "$bin"
+            retry_apple "codesign ${target}" \
+              codesign --force --options runtime --timestamp \
+              --sign "$APPLE_SIGNING_IDENTITY" --keychain "$keychain" "$bin"
+            codesign --verify --strict --verbose=2 "$bin"
+
+            zip_path="$RUNNER_TEMP/notarize-${target}.zip"
+            rm -f "$zip_path"
+            ditto -c -k --sequesterRsrc "$RUNNER_TEMP/binaries/${target}" "$zip_path"
+            notarize_artifact "river (${target})" "$zip_path" river-cli-ci "$RUNNER_TEMP/notary-${target}.json"
+            rm -f "$zip_path"
+          done
+
+      - name: Clean up temporary signing keychain
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -f "${SIGNING_P12:-}" "$RUNNER_TEMP"/notarize-*.zip
+          if [ -n "${SIGNING_KEYCHAIN:-}" ] && [ -f "$SIGNING_KEYCHAIN" ]; then
+            security delete-keychain "$SIGNING_KEYCHAIN" || true
+          fi
+
+      - name: Package tarballs, generate SHA256SUMS, and render Homebrew formula
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/dist"
+          stage_root="$RUNNER_TEMP/stage"
+          homebrew_dir="$RUNNER_TEMP/homebrew"
+          rm -rf "$dist" "$stage_root" "$homebrew_dir"
+          mkdir -p "$dist" "$stage_root" "$homebrew_dir/Formula"
+
+          for target in \
+            aarch64-apple-darwin \
+            x86_64-apple-darwin \
+            aarch64-unknown-linux-gnu \
+            x86_64-unknown-linux-gnu; do
+            stage="${stage_root}/${target}"
+            mkdir -p "$stage"
+            install -m 0755 "$RUNNER_TEMP/binaries/${target}/river" "${stage}/river"
+            install -m 0644 LICENSE "${stage}/LICENSE"
+            install -m 0644 README.md "${stage}/README.md"
+
+            tarball="${dist}/river-${RELEASE_TAG}-${target}.tar.gz"
+            COPYFILE_DISABLE=1 tar -czf "$tarball" -C "$stage" river LICENSE README.md
+            members="$(tar -tzf "$tarball" | LC_ALL=C sort | paste -sd ' ' -)"
+            if [ "$members" != "LICENSE README.md river" ]; then
+              echo "::error::Unexpected tarball entries in ${tarball}: ${members}" >&2
+              exit 1
+            fi
+          done
+
+          (
+            cd "$dist"
+            LC_ALL=C shasum -a 256 \
+              "river-${RELEASE_TAG}-aarch64-apple-darwin.tar.gz" \
+              "river-${RELEASE_TAG}-aarch64-unknown-linux-gnu.tar.gz" \
+              "river-${RELEASE_TAG}-x86_64-apple-darwin.tar.gz" \
+              "river-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz" \
+              > SHA256SUMS
+            shasum -a 256 -c SHA256SUMS
+          )
+
+          python3 scripts/render-homebrew-formula.py \
+            --version "$RELEASE_VERSION" \
+            --checksums "${dist}/SHA256SUMS" \
+            --repo "$GITHUB_REPOSITORY" \
+            --out "${homebrew_dir}/Formula/river.rb"
+
+          echo "RELEASE_DIST=${dist}" >> "$GITHUB_ENV"
+          echo "RELEASE_CHECKSUMS=${dist}/SHA256SUMS" >> "$GITHUB_ENV"
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: river-cli-release-${{ needs.verify-ref.outputs.tag }}-${{ needs.verify-ref.outputs.mode }}
+          path: ${{ env.RELEASE_DIST }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload rendered Homebrew formula artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: river-cli-homebrew-formula
+          path: ${{ runner.temp }}/homebrew/Formula/river.rb
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Attest build provenance
+        if: needs.verify-ref.outputs.mode == 'publish'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ env.RELEASE_CHECKSUMS }}
+
+      - name: Publish GitHub Release
+        if: needs.verify-ref.outputs.mode == 'publish'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sh scripts/publish-release.sh "$RELEASE_TAG" \
+            "${RELEASE_DIST}/river-${RELEASE_TAG}-aarch64-apple-darwin.tar.gz" \
+            "${RELEASE_DIST}/river-${RELEASE_TAG}-x86_64-apple-darwin.tar.gz" \
+            "${RELEASE_DIST}/river-${RELEASE_TAG}-aarch64-unknown-linux-gnu.tar.gz" \
+            "${RELEASE_DIST}/river-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz" \
+            "${RELEASE_DIST}/SHA256SUMS"
+
+  update-homebrew:
+    name: Update Homebrew tap
+    needs: [verify-ref, release]
+    if: needs.verify-ref.outputs.mode == 'publish' && needs.verify-ref.outputs.is_prerelease != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - name: Download rendered Homebrew formula
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: river-cli-homebrew-formula
+          path: ${{ runner.temp }}/homebrew/Formula
+
+      - name: Check Homebrew tap App credentials
+        env:
+          HOMEBREW_TAP_APP_ID: ${{ vars.HOMEBREW_TAP_APP_ID }}
+          HOMEBREW_TAP_APP_PRIVATE_KEY: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$HOMEBREW_TAP_APP_ID" ] || { echo "::error::Missing vars.HOMEBREW_TAP_APP_ID" >&2; exit 1; }
+          [ -n "$HOMEBREW_TAP_APP_PRIVATE_KEY" ] || { echo "::error::Missing secrets.HOMEBREW_TAP_APP_PRIVATE_KEY" >&2; exit 1; }
+
+      - name: Mint Homebrew tap GitHub App token
+        id: tap_token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        with:
+          app-id: ${{ vars.HOMEBREW_TAP_APP_ID }}
+          private-key: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}
+          owner: riverai-org
+          repositories: homebrew-tap
+          permission-contents: write
+
+      - name: Push Formula/river.rb to riverai-org/homebrew-tap
+        env:
+          TAP_TOKEN: ${{ steps.tap_token.outputs.token }}
+          RELEASE_VERSION: ${{ needs.verify-ref.outputs.version }}
+        run: |
+          set -euo pipefail
+          formula_src="$RUNNER_TEMP/homebrew/Formula/river.rb"
+          [ -f "$formula_src" ] || { echo "::error::Missing downloaded Formula/river.rb" >&2; exit 1; }
+
+          basic="$(printf 'x-access-token:%s' "$TAP_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::$basic"
+          auth_header="Authorization: Basic ${basic}"
+
+          tap_dir="$RUNNER_TEMP/homebrew-tap"
+          rm -rf "$tap_dir"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraHeader" \
+            GIT_CONFIG_VALUE_0="$auth_header" \
+            git clone --depth 1 --branch main https://github.com/riverai-org/homebrew-tap.git "$tap_dir"
+
+          mkdir -p "${tap_dir}/Formula"
+          cp "$formula_src" "${tap_dir}/Formula/river.rb"
+
+          cd "$tap_dir"
+          if [ -z "$(git status --porcelain -- Formula/river.rb)" ]; then
+            echo "Formula/river.rb is already up to date for river ${RELEASE_VERSION}"
+            exit 0
+          fi
+
+          git add Formula/river.rb
+          git -c user.name="River CLI Bot" -c user.email="noreply@river.ai" \
+            commit -m "river ${RELEASE_VERSION}"
+
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraHeader" \
+            GIT_CONFIG_VALUE_0="$auth_header" \
+            git push origin HEAD:refs/heads/main
